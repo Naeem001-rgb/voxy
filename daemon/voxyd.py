@@ -52,6 +52,20 @@ MAX_RECORD_SECONDS = 120
 SAMPLE_RATE = 16000
 MIN_AUDIO_BYTES = 4096  # below this the clip is silence/noise; skip the API call
 
+# Silence gate — whisper hallucinates on mic noise/fan hum ("The following
+# is a video of the application.", "ご視聴ありがとうございました。", echoes of
+# our own prompt). Amplitude can NOT separate speech from this machine's
+# room tone (measured: speech mean_abs 376, room noise 337–416 — the noise
+# floor is as loud as speech), so the local check below only catches true
+# digital silence as a cheap pre-filter. The real gate is whisper's own
+# confidence: verbose_json returns per-segment no_speech_prob/avg_logprob,
+# and segments failing both thresholds are dropped as hallucinations
+# (measured on this mic: noise → no_speech_prob 0.993, logprob -1.53;
+# speech → 0.063, -0.22).
+NO_SPEECH_PROB_MAX = 0.6  # segment probably contains no speech above this
+LOGPROB_MIN = -0.8        # and below this the decode is low-confidence
+SILENCE_MEAN_ABS = 50     # digital silence / dead-capture pre-filter only
+
 # linux/input-event-codes.h keycodes used for the paste-to-finish chord
 KEY_V = 47
 
@@ -202,13 +216,50 @@ def stop_recording() -> None:
 
 
 # --------------------------------------------------------------------------
+# silence gate
+# --------------------------------------------------------------------------
+def wav_is_silent(wav: Path) -> bool:
+    """True when the clip is digitally dead (pre-filter only).
+
+    pw-record owns dictation.wav while recording, so the samples only become
+    readable after stop_recording() — measure them here, not mid-recording.
+    This deliberately only catches true digital silence: on this hardware
+    the mic's room-tone floor (mean_abs ≈ 337–416) is as loud as speech
+    (≈ 376), so any amplitude threshold high enough to reject the fan hum
+    would also reject real dictation. Hallucination filtering on live
+    noise is whisper's job — see transcribe().
+    """
+    try:
+        with wave.open(str(wav), "rb") as w:
+            frames = w.readframes(w.getnframes())
+    except (OSError, wave.Error) as exc:
+        log(f"silence gate could not read {wav}: {exc} — treating as silent")
+        return True
+    count = len(frames) // 2  # s16 mono
+    if count == 0:
+        return True
+    total = sum(abs(s) for s in struct.unpack_from(f"<{count}h", frames))
+    return total / count < SILENCE_MEAN_ABS
+
+
+# --------------------------------------------------------------------------
 # transcription (Groq)
 # --------------------------------------------------------------------------
 def transcribe(wav: Path, api_key: str, model: str) -> str:
-    """Ship the WAV to Groq, return the polished transcript."""
+    """Ship the WAV to Groq, return the polished transcript.
+
+    verbose_json brings per-segment confidence (no_speech_prob,
+    avg_logprob). Whisper WILL emit hallucinated text on noise — the
+    segments carry the tell: measured, room noise decodes with
+    no_speech_prob ≈ 0.99 while speech sits ≈ 0.06. Segments failing both
+    confidence thresholds are dropped; if nothing survives, the whole clip
+    was silence and we report that instead of pasting hallucinations.
+    """
     size = wav.stat().st_size
     if size < MIN_AUDIO_BYTES:
         raise RuntimeError(f"clip too small to be speech ({size} bytes)")
+    if wav_is_silent(wav):
+        raise RuntimeError("clip is silent — nothing dictated")
 
     curl = subprocess.run(
         [
@@ -219,7 +270,7 @@ def transcribe(wav: Path, api_key: str, model: str) -> str:
             "-F", f"model={model}",
             "-F", f"prompt={PROMPT}",
             "-F", "temperature=0",
-            "-F", "response_format=json",
+            "-F", "response_format=verbose_json",
         ],
         capture_output=True,
         text=True,
@@ -233,10 +284,24 @@ def transcribe(wav: Path, api_key: str, model: str) -> str:
         raise RuntimeError(f"groq returned non-JSON: {curl.stdout[:200]}") from exc
     if "error" in body:
         raise RuntimeError(f"groq error: {body['error'].get('message', body['error'])}")
-    text = str(body.get("text", "")).strip()
+    segments = body.get("segments") or []
+    if segments:
+        kept = [
+            seg for seg in segments
+            if seg.get("no_speech_prob", 0) <= NO_SPEECH_PROB_MAX
+            and seg.get("avg_logprob", 0) >= LOGPROB_MIN
+        ]
+        dropped = len(segments) - len(kept)
+        if dropped:
+            log(f"dropped {dropped}/{len(segments)} low-confidence segment(s)")
+        text = "".join(str(seg.get("text", "")) for seg in kept).strip()
+    else:
+        # no segments (short clip / non-verbose response): fall back to the
+        # whole-clip text; nothing finer-grained is available
+        text = str(body.get("text", "")).strip()
     if not text:
-        raise RuntimeError("groq returned an empty transcript")
-    return text
+        raise RuntimeError("clip is silent — nothing dictated")
+    return " ".join(text.split())
 
 
 # --------------------------------------------------------------------------
@@ -457,6 +522,7 @@ def iocr(nr: int, size: int) -> int:
 
 EVIOCGBIT_KEY = iocr(0x21, 96)
 EVIOCGNAME = iocr(0x06, 256)
+EVIOCGKEY = iocr(0x20, 96)  # live key-state bitmap (KEY_MAX/8 bytes)
 
 DEV: tuple[str, bool] = ("", False)  # (device path, does it advertise KEY_FN)
 
@@ -511,6 +577,25 @@ def pick_keyboard() -> tuple[str, bool]:
     raise RuntimeError("no readable /dev/input keyboard found (are you in the `input` group?)")
 
 
+def reconcile_keys(fd: int, held: set[int]) -> None:
+    """Heal `held` against the device's live key state (EVIOCGKEY).
+
+    A lost key-up (USB hiccup, dropped event) leaves a phantom key in
+    `held` forever — the chord can never re-arm and, worse, chord_dirty
+    can never clear. The kernel keeps the truth in a key bitmap; on each
+    idle timeout we diff against it and drop phantom holds.
+    """
+    try:
+        buf = bytearray(96)
+        fcntl.ioctl(fd, EVIOCGKEY, buf, True)
+    except OSError:
+        return  # transient; the next idle pass retries
+    live = {i for i in range(768) if buf[i // 8] >> (i % 8) & 1}
+    for stale in held - live:
+        held.discard(stale)
+        log(f"reconcile: dropped phantom key {stale} from held set")
+
+
 def run_listener(trigger: frozenset[int], on_trigger, on_enter, on_paste) -> None:
     """Read EV_KEY events; fire on_trigger when the trigger chord is pressed
     together (e.g. Ctrl+Shift), on_enter when Enter is pressed, on_paste when
@@ -523,10 +608,14 @@ def run_listener(trigger: frozenset[int], on_trigger, on_enter, on_paste) -> Non
     chord_armed = False    # chord fully held and nothing else pressed since
     chord_fired = False    # on_trigger already ran for this chord hold
     paste_armed = False    # ctrl(+shift) held and V armed — the paste chord
+    chord_dirty = False    # a non-trigger key was seen during this mod-hold
+                           # session; the chord may not arm until every
+                           # trigger member has been released
     try:
         while True:
             r, _, _ = select.select([fd], [], [], 0.5)
             if not r:
+                reconcile_keys(fd, held)
                 continue
             # one read can carry several input_events (24 bytes each on 64-bit)
             try:
@@ -547,46 +636,84 @@ def run_listener(trigger: frozenset[int], on_trigger, on_enter, on_paste) -> Non
                         # every chord member down? then the chord is armed —
                         # and if we were already recording, this press ends it.
                         # V arriving on top disarms: ctrl+shift+V is the
-                        # terminal's paste, never a dictation toggle.
-                        if trigger <= held and KEY_V not in held:
+                        # terminal's paste, never a dictation toggle — and a
+                        # V that came and went earlier in this mod-hold
+                        # session (chord_dirty) poisons arming just the same.
+                        if trigger <= held and KEY_V not in held and not chord_dirty:
                             if chord_fired:
                                 on_trigger()  # second chord while recording = stop
                                 chord_fired = False
                             else:
                                 chord_armed = True
                     elif ecode == KEY_V and _paste_mods_ok(held, trigger):
-                        paste_armed = True  # pure ctrl(+shift)+v paste chord
+                        # pure ctrl(+shift)+v paste chord. Only dirty the
+                        # mod-hold session when a trigger member is actually
+                        # held: a right-ctrl paste never touches the trigger,
+                        # and a dirty flag it sets would never clear (the
+                        # clear runs on trigger-member release) — killing
+                        # the NEXT dictation chord instead.
+                        paste_armed = True
+                        if trigger & held:
+                            chord_dirty = True
                     elif ecode not in _PASTE_MODS:
                         chord_armed = False  # extra key = some other shortcut
                         paste_armed = False
+                        if trigger & held:
+                            chord_dirty = True
                 elif evalue == VAL_UP:
                     was = ecode in held
                     held.discard(ecode)
                     if ecode in trigger:
+                        # chord_fired must die with the chord: if it
+                        # survives the release, the NEXT ctrl+shift-anything
+                        # (a terminal's Ctrl+Shift+V paste!) re-fires
+                        # on_trigger on the second member's key-down —
+                        # the user's paste started recordings out of nowhere.
+                        chord_fired = False
                         if chord_armed and was:
                             on_trigger()          # chord pressed together → go
                             chord_fired = True
                         chord_armed = False
+                        # mod-hold session over once every member is up —
+                        # a fresh chord may arm cleanly again
+                        if not (trigger & held):
+                            chord_dirty = False
                     elif was:
                         chord_armed = False
-                        if ecode in _PASTE_MODS:
-                            paste_armed = False
+                        # NOTE: a paste-mod release does NOT clear
+                        # paste_armed — the V release owns that. Clearing
+                        # here broke right-ctrl paste-to-finish when the
+                        # ctrl came up a hair before the V.
+                    if ecode == KEY_V:
+                        # a V release always breaks the chord, even one we
+                        # never saw go down (missed/truncated event): the
+                        # terminal's Ctrl+Shift+V must never toggle voxy
+                        chord_armed = False
+                        if trigger & held:
+                            chord_dirty = True
                 elif evalue == VAL_REPEAT:
-                    chord_armed = False
-                    paste_armed = False
+                    # A repeat carries no new state — the key is already
+                    # held. The kernel autorepeats held keys (mods included,
+                    # ~250 ms typematic), so treating repeats as fresh
+                    # presses killed every chord assembled or held slower
+                    # than the repeat delay. Ignore them.
+                    pass
                 # fire paste-to-finish on the V *release* — by then the app has
                 # already pasted (the empty clipboard), so our synthetic paste
                 # later can't race the user's keystroke. ONLY the pure ctrl+V
                 # chord fires it: ctrl+shift+V is the terminal's own paste and
-                # voxy has no business reacting to it (the user pastes, voxy
-                # stops recording via the shift release otherwise — bug).
-                if (
-                    ecode == KEY_V and evalue == VAL_UP and paste_armed
-                    and not (trigger <= held or (KEY_LEFTSHIFT in held or KEY_RIGHTSHIFT in held))
-                ):
+                # voxy has no business reacting to it (a terminal paste during
+                # a recording is ignored; the next chord or Enter stops it).
+                # paste_armed dies on every V release, gated or not — a stale
+                # flag plus a phantom later V-up would stop a live recording.
+                if ecode == KEY_V and evalue == VAL_UP:
+                    if (
+                        paste_armed
+                        and not (trigger <= held or (KEY_LEFTSHIFT in held or KEY_RIGHTSHIFT in held))
+                    ):
+                        if RECORDING["proc"] is not None:
+                            on_paste()
                     paste_armed = False
-                    if RECORDING["proc"] is not None:
-                        on_paste()
                 if ecode == KEY_ENTER and evalue == VAL_DOWN and not (trigger <= held):
                     on_enter()
     finally:
@@ -617,7 +744,11 @@ def transcribe_and_type() -> None:
     except Exception as exc:
         beep("error")
         log(f"FAILED: {exc}")
-        notify("Voxy failed", str(exc)[:160], urgent=True)
+        # "clip too small" / "clip is silent" are the user saying nothing —
+        # not failures worth a critical toast. Everything else keeps the
+        # urgent notification.
+        quiet = "too small" in str(exc) or "silent" in str(exc)
+        notify("Voxy failed", str(exc)[:160], urgent=not quiet)
 
 
 def on_trigger() -> None:
