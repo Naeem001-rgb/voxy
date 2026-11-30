@@ -74,7 +74,14 @@ if [ "$(id -u)" -ne 0 ]; then
   SUDO="sudo"
 fi
 
-missing() { command -v "$1" >/dev/null 2>&1; }
+has_command() { command -v "$1" >/dev/null 2>&1; }
+
+if has_command dnf; then MGR=dnf
+elif has_command apt-get; then MGR=apt
+elif has_command pacman; then MGR=pacman
+elif has_command zypper; then MGR=zypper
+else MGR=""
+fi
 
 # binary → package name, per package manager
 PKGS=()
@@ -88,15 +95,15 @@ choose_pkgs() {
     pacman) pw="pipewire-audio";   pa="pipewire-audio";   ny="libnotify";       cu="curl"; wc="wl-clipboard" ;;
     zypper) pw="pipewire";         pa="pulseaudio-utils"; ny="libnotify-tools"; cu="curl"; wc="wl-clipboard" ;;
   esac
-  missing pw-record   || true; missing pw-record   && PKGS+=("$pw")
-  missing paplay      && PKGS+=("$pa")
-  missing notify-send && PKGS+=("$ny")
-  missing curl        && PKGS+=("$cu")
-  missing wl-copy     && PKGS+=("$wc")
-  missing ydotool     && PKGS+=("ydotool")
+  has_command pw-record   || PKGS+=("$pw")
+  has_command paplay      || PKGS+=("$pa")
+  has_command notify-send || PKGS+=("$ny")
+  has_command curl        || PKGS+=("$cu")
+  has_command wl-copy     || PKGS+=("$wc")
+  has_command ydotool     || PKGS+=("ydotool")
 }
 
-if missing pw-record && missing paplay && missing notify-send && missing curl && missing wl-copy && missing ydotool; then
+if has_command pw-record && has_command paplay && has_command notify-send && has_command curl && has_command wl-copy && has_command ydotool; then
   say "all dependencies already present"
 else
   if [ -z "$MGR" ]; then
@@ -115,17 +122,10 @@ else
   fi
 fi
 
-if command -v dnf >/dev/null 2>&1; then MGR=dnf
-elif command -v apt-get >/dev/null 2>&1; then MGR=apt
-elif command -v pacman >/dev/null 2>&1; then MGR=pacman
-elif command -v zypper >/dev/null 2>&1; then MGR=zypper
-else MGR=""
-fi
-
 # final dependency check
 DEP_MISSING=0
 for bin in python3 pw-record paplay notify-send curl wl-copy ydotool; do
-  if ! missing "$bin"; then
+  if ! has_command "$bin"; then
     warn "still missing: $bin — install it manually, dictation may not work without it"
     DEP_MISSING=1
   fi

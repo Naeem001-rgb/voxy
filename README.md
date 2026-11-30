@@ -5,7 +5,8 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 Run `npm run package:daemon` on Linux to build the installer in `dist/`. Attach
 the archive to the Voxy product under File Downloads in Creem. The `/thanks`
 page sends customers to Creem to sign in with their checkout email and retrieve
-the files for their purchase. The pricing button currently points to `#pricing`.
+the files for their purchase. Set `CREEM_PRODUCT_ID` to the live product ID from
+its Creem payment link and rebuild the site to enable the pricing button.
 
 ## Getting Started
 

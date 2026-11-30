@@ -14,6 +14,11 @@ const INCLUDED = [
 ];
 
 export default function Pricing() {
+  const productId = process.env.CREEM_PRODUCT_ID?.trim();
+  const checkoutUrl = productId && /^prod_[A-Za-z0-9_-]+$/.test(productId)
+    ? `https://www.creem.io/payment/${productId}`
+    : undefined;
+
   return (
     <section id="pricing" className="scroll-mt-20 px-[clamp(16px,3vw,40px)] py-[var(--secpad)]">
       <div className="rounded-[32px] bg-[#ececf1] px-6 py-[clamp(48px,6vw,88px)] shadow-[0_16px_44px_-22px_rgba(26,26,23,0.28)] md:px-12">
@@ -51,13 +56,17 @@ export default function Pricing() {
                   one-time
                 </span>
               </p>
-              <a
-                href="#pricing"
-                className="btn btn-dark mt-6 w-full justify-center !bg-ink !text-cream"
-              >
-                <TuxIcon className="h-4 w-4" />
-                Get {BRAND.name} — {BRAND.price}
-              </a>
+              {checkoutUrl ? (
+                <a
+                  href={checkoutUrl}
+                  className="btn btn-dark mt-6 w-full justify-center !bg-ink !text-cream"
+                >
+                  <TuxIcon className="h-4 w-4" />
+                  Get {BRAND.name} — {BRAND.price}
+                </a>
+              ) : (
+                <p className="mt-6 text-sm text-inksoft">Checkout is currently unavailable.</p>
+              )}
             </div>
 
             {/* feature list */}
