@@ -6,6 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "package:daemon": "mkdir -p dist && tar -czf dist/voxy-1.0.1-linux-x64.tar.gz --transform='s,^,voxy-1.0.1/,' -C daemon voxyd.py voxyctl.py install.sh voxyd.service README.md",
     "lint": "eslint"
   },
   "dependencies": {

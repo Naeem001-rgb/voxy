@@ -18,12 +18,15 @@ import math
 import os
 import select
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 from pathlib import Path
+from typing import BinaryIO
 
 # --------------------------------------------------------------------------
 # paths & config
@@ -50,7 +53,8 @@ PROMPT = (
 
 MAX_RECORD_SECONDS = 120
 SAMPLE_RATE = 16000
-MIN_AUDIO_BYTES = 4096  # below this the clip is silence/noise; skip the API call
+MIN_AUDIO_BYTES = 4096 - 44  # audio payload in a 4 KiB PCM WAV with a standard header
+MAX_AUDIO_BYTES = 25 * 1024 * 1024  # Groq free-tier upload limit
 
 # Silence gate — whisper hallucinates on mic noise/fan hum ("The following
 # is a video of the application.", "ご視聴ありがとうございました。", echoes of
@@ -216,30 +220,54 @@ def stop_recording() -> None:
 
 
 # --------------------------------------------------------------------------
-# silence gate
+# WAV validation and silence gate
 # --------------------------------------------------------------------------
-def wav_is_silent(wav: Path) -> bool:
-    """True when the clip is digitally dead (pre-filter only).
-
-    pw-record owns dictation.wav while recording, so the samples only become
-    readable after stop_recording() — measure them here, not mid-recording.
-    This deliberately only catches true digital silence: on this hardware
-    the mic's room-tone floor (mean_abs ≈ 337–416) is as loud as speech
-    (≈ 376), so any amplitude threshold high enough to reject the fan hum
-    would also reject real dictation. Hallucination filtering on live
-    noise is whisper's job — see transcribe().
-    """
+def prepare_wav(wav: Path, upload: BinaryIO) -> None:
+    """Write only the parsed audio frames into a fresh WAV for upload."""
     try:
-        with wave.open(str(wav), "rb") as w:
-            frames = w.readframes(w.getnframes())
-    except (OSError, wave.Error) as exc:
-        log(f"silence gate could not read {wav}: {exc} — treating as silent")
-        return True
-    count = len(frames) // 2  # s16 mono
-    if count == 0:
-        return True
-    total = sum(abs(s) for s in struct.unpack_from(f"<{count}h", frames))
-    return total / count < SILENCE_MEAN_ABS
+        with os.fdopen(os.open(wav, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_AUDIO_BYTES:
+                raise ValueError("expected a regular WAV file of at most 25 MiB")
+            with wave.open(source, "rb") as reader:
+                params = reader.getparams()
+                # Python 3.15+ also accepts IEEE float WAVs. Older readers
+                # accept PCM only, including extensible PCM on 3.12+.
+                is_float = hasattr(reader, "getformat") and reader.getformat() == wave.WAVE_FORMAT_IEEE_FLOAT
+                widths = (4, 8) if is_float else (1, 2, 3, 4)
+                if params.sampwidth not in widths or params.framerate <= 0:
+                    raise ValueError("unsupported WAV sample format")
+                frame_bytes = params.sampwidth * params.nchannels
+                expected = params.nframes * frame_bytes
+                if not MIN_AUDIO_BYTES <= expected <= info.st_size:
+                    raise ValueError("invalid or insufficient WAV audio data")
+                frames = reader.readframes(params.nframes)
+                if len(frames) != expected:
+                    raise ValueError("incomplete WAV audio data")
+
+        # Compare mean amplitude on the same signed 16-bit scale as the mic.
+        width = params.sampwidth
+        if is_float:
+            samples = struct.iter_unpack("<f" if width == 4 else "<d", frames)
+            amplitude = sum(abs(value) * 32768 for (value,) in samples)
+        elif width == 1:
+            amplitude = sum(abs(value - 128) * 256 for value in frames)
+        else:
+            samples = struct.iter_unpack("<" + "x" * (width - 2) + "h", frames)
+            amplitude = sum(abs(value) for (value,) in samples)
+        if not math.isfinite(amplitude) or amplitude < SILENCE_MEAN_ABS * (len(frames) // width):
+            raise RuntimeError("clip is silent — nothing dictated")
+
+        with wave.open(upload, "wb") as writer:
+            writer.setnchannels(params.nchannels)
+            if is_float:
+                writer.setformat(wave.WAVE_FORMAT_IEEE_FLOAT)
+            writer.setsampwidth(width)
+            writer.setframerate(params.framerate)
+            writer.writeframes(frames)
+        upload.seek(0)
+    except (EOFError, OSError, ValueError, wave.Error, struct.error) as exc:
+        raise RuntimeError(f"invalid WAV: {exc}") from exc
 
 
 # --------------------------------------------------------------------------
@@ -255,27 +283,29 @@ def transcribe(wav: Path, api_key: str, model: str) -> str:
     confidence thresholds are dropped; if nothing survives, the whole clip
     was silence and we report that instead of pasting hallucinations.
     """
-    size = wav.stat().st_size
-    if size < MIN_AUDIO_BYTES:
-        raise RuntimeError(f"clip too small to be speech ({size} bytes)")
-    if wav_is_silent(wav):
-        raise RuntimeError("clip is silent — nothing dictated")
-
-    curl = subprocess.run(
-        [
-            "curl", "-sS", "--fail-with-body", "--max-time", "60",
-            "-X", "POST", GROQ_URL,
-            "-H", f"Authorization: Bearer {api_key}",
-            "-F", f"file=@{wav};type=audio/wav",
-            "-F", f"model={model}",
-            "-F", f"prompt={PROMPT}",
-            "-F", "temperature=0",
-            "-F", "response_format=verbose_json",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=70,
-    )
+    if not api_key or any(c.isspace() or not c.isprintable() for c in api_key):
+        raise RuntimeError("invalid Groq API key")
+    with tempfile.TemporaryFile() as upload:
+        prepare_wav(wav, upload)
+        # curl reads the checked audio from this private descriptor. The
+        # Authorization header travels over stdin so it stays out of argv.
+        fd = upload.fileno()
+        curl = subprocess.run(
+            [
+                "curl", "--disable", "-sS", "--fail-with-body", "--max-time", "60",
+                "-X", "POST", GROQ_URL, "-H", "@-",
+                "-F", f"file=@/proc/self/fd/{fd};filename=dictation.wav;type=audio/wav",
+                "--form-string", f"model={model}",
+                "--form-string", f"prompt={PROMPT}",
+                "-F", "temperature=0",
+                "-F", "response_format=verbose_json",
+            ],
+            pass_fds=(fd,),
+            input=f"Authorization: Bearer {api_key}\n",
+            capture_output=True,
+            text=True,
+            timeout=70,
+        )
     if curl.returncode != 0:
         raise RuntimeError(f"groq request failed: {curl.stderr.strip() or curl.stdout.strip()}")
     try:
@@ -299,9 +329,13 @@ def transcribe(wav: Path, api_key: str, model: str) -> str:
         # no segments (short clip / non-verbose response): fall back to the
         # whole-clip text; nothing finer-grained is available
         text = str(body.get("text", "")).strip()
+    # Typing and pasting may target a terminal. Keep one line of text and
+    # discard control characters before either insertion path receives it.
+    text = " ".join(text.split())
+    text = "".join(c for c in text if ord(c) >= 32 and not 127 <= ord(c) <= 159).strip()
     if not text:
         raise RuntimeError("clip is silent — nothing dictated")
-    return " ".join(text.split())
+    return text
 
 
 # --------------------------------------------------------------------------
@@ -361,7 +395,8 @@ def clipboard_set(text: str) -> bool:
         return False
     try:
         subprocess.run(
-            ["wl-copy", "--", text],
+            ["wl-copy", "--type", "text/plain;charset=utf-8"],
+            input=text.encode("utf-8"),
             env=clipboard_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

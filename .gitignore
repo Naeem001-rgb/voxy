@@ -19,6 +19,9 @@
 
 # production
 /build
+# Paid installers are attached to the Creem product.
+/dist/*.tar.gz
+/public/downloads/*.tar.gz
 
 # misc
 .DS_Store

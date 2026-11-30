@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -24,40 +25,31 @@ from voxyd import (  # noqa: E402
 )
 
 
-def main() -> None:
-    cfg = load_config()
-    key = load_key(cfg)
-    if not key:
-        print("no Groq API key — paste it into ~/.config/voxy/config.json (groq_api_key)")
-        raise SystemExit(1)
-    model = str(cfg.get("model") or DEFAULT_MODEL)
-
-    if len(sys.argv) >= 3 and sys.argv[1] == "file":
-        wav = Path(sys.argv[2])
-        if not wav.exists():
-            print(f"{wav} not found")
-            raise SystemExit(1)
-    else:
-        seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 5.0
-        wav = Path("/tmp/voxyctl-clip.wav")
-        wav.unlink(missing_ok=True)
-        print(f"recording {seconds}s from default mic ({SAMPLE_RATE} Hz mono)… speak now")
-        proc = subprocess.Popen(
-            [
-                "pw-record",
-                "--rate", str(SAMPLE_RATE),
-                "--channels", "1",
-                "--format", "s16",
-                str(wav),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+def record(wav: Path, seconds: float) -> None:
+    print(f"recording {seconds}s from default mic ({SAMPLE_RATE} Hz mono)… speak now")
+    proc = subprocess.Popen(
+        [
+            "pw-record",
+            "--rate", str(SAMPLE_RATE),
+            "--channels", "1",
+            "--format", "s16",
+            str(wav),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
         time.sleep(seconds)
+    finally:
         proc.terminate()
-        proc.wait(timeout=5)
-        print(f"captured {wav.stat().st_size} bytes → calling Groq {model}…")
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
+
+def print_transcript(wav: Path, key: str, model: str) -> None:
     t0 = time.monotonic()
     try:
         text = transcribe(wav, key, model)
@@ -67,6 +59,26 @@ def main() -> None:
     dt = time.monotonic() - t0
     print(f"--- transcript ({dt:.2f}s round trip) ---")
     print(text)
+
+
+def main() -> None:
+    cfg = load_config()
+    key = load_key(cfg)
+    if not key:
+        print("no Groq API key — paste it into ~/.config/voxy/config.json (groq_api_key)")
+        raise SystemExit(1)
+    model = str(cfg.get("model") or DEFAULT_MODEL)
+    if len(sys.argv) >= 3 and sys.argv[1] == "file":
+        print_transcript(Path(sys.argv[2]), key, model)
+        return
+
+    args = sys.argv[2:] if sys.argv[1:2] == ["record"] else sys.argv[1:]
+    seconds = float(args[0]) if args else 5.0
+    with tempfile.TemporaryDirectory(prefix="voxyctl-") as directory:
+        wav = Path(directory) / "clip.wav"
+        record(wav, seconds)
+        print(f"captured {wav.stat().st_size} bytes → calling Groq {model}…")
+        print_transcript(wav, key, model)
 
 
 if __name__ == "__main__":

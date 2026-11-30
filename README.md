@@ -1,5 +1,12 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## Paid downloads
+
+Run `npm run package:daemon` on Linux to build the installer in `dist/`. Attach
+the archive to the Voxy product under File Downloads in Creem. The `/thanks`
+page sends customers to Creem to sign in with their checkout email and retrieve
+the files for their purchase. The pricing button currently points to `#pricing`.
+
 ## Getting Started
 
 First, run the development server:
